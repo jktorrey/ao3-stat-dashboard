@@ -1,6 +1,8 @@
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import closing
+
 
 DATABASE_NAME = Path(__file__).resolve().parent / "ao3_stats.db"
 
@@ -986,3 +988,129 @@ def set_daily_summary_sender(sender):
 
     connection.commit()
     connection.close()
+
+# ------------------------------------------------------------------
+# Discovery health and retry state
+# ------------------------------------------------------------------
+
+DISCOVERY_DEFAULTS = {
+    "last_discovery_attempt": None,
+    "last_successful_discovery": None,
+    "last_discovery_error": None,
+    "last_discovery_failure": None,
+    "discovery_retry_after": None,
+    "discovery_failure_count": 0,
+}
+
+
+def get_discovery_state():
+    state = DISCOVERY_DEFAULTS.copy()
+
+    with closing(sqlite3.connect(DATABASE_NAME)) as connection, connection:
+        rows = connection.execute("""
+            SELECT key, value
+            FROM settings
+            WHERE key IN (
+                'last_discovery_attempt',
+                'last_successful_discovery',
+                'last_discovery_error',
+                'last_discovery_failure',
+                'discovery_retry_after',
+                'discovery_failure_count'
+            )
+        """).fetchall()
+
+    for key, value in rows:
+        state[key] = value
+
+    state["discovery_failure_count"] = int(
+        state["discovery_failure_count"]
+    )
+
+    return state
+
+
+def _write_discovery_settings(connection, settings):
+    for key, value in settings.items():
+        if key not in DISCOVERY_DEFAULTS:
+            raise ValueError(
+                f"Unknown discovery setting: {key}"
+            )
+
+        if value is None:
+            connection.execute("""
+                DELETE FROM settings
+                WHERE key = ?
+            """, (key,))
+
+        else:
+            if isinstance(value, datetime):
+                value = value.isoformat()
+
+            connection.execute("""
+                INSERT INTO settings (key, value)
+                VALUES (?, ?)
+                ON CONFLICT(key)
+                DO UPDATE SET value = excluded.value
+            """, (key, str(value)))
+
+
+def record_discovery_attempt(timestamp=None):
+    if timestamp is None:
+        timestamp = datetime.now(timezone.utc)
+
+    with closing(sqlite3.connect(DATABASE_NAME)) as connection, connection:
+        _write_discovery_settings(
+            connection,
+            {
+                "last_discovery_attempt": timestamp,
+            },
+        )
+
+
+def record_discovery_success(timestamp=None):
+    if timestamp is None:
+        timestamp = datetime.now(timezone.utc)
+
+    with closing(sqlite3.connect(DATABASE_NAME)) as connection, connection:
+        _write_discovery_settings(
+            connection,
+            {
+                "last_successful_discovery": timestamp,
+                "discovery_failure_count": 0,
+                "discovery_retry_after": None,
+            },
+        )
+
+
+def record_discovery_failure(
+    error,
+    retry_after,
+    timestamp=None,
+):
+    if timestamp is None:
+        timestamp = datetime.now(timezone.utc)
+
+    with closing(sqlite3.connect(DATABASE_NAME)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute("""
+            SELECT value
+            FROM settings
+            WHERE key = 'discovery_failure_count'
+        """).fetchone()
+
+        failure_count = int(row[0]) if row else 0
+        failure_count += 1
+
+        _write_discovery_settings(
+            connection,
+            {
+                "last_discovery_error": str(error),
+                "last_discovery_failure": timestamp,
+                "discovery_failure_count": failure_count,
+                "discovery_retry_after": retry_after,
+            },
+        )
+
+    return failure_count

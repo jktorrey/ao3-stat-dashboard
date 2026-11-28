@@ -1,5 +1,7 @@
 import time
-from datetime import date
+from datetime import date, datetime, timezone
+from email.utils import parsedate_to_datetime
+from math import ceil
 import re
 from urllib.parse import (
     urlencode,
@@ -78,6 +80,27 @@ class AO3CircuitOpen(
     AO3TransportUnavailable
 ):
     pass
+
+
+class AO3HTTPError(RuntimeError):
+
+    def __init__(
+        self,
+        status_code,
+        url,
+        retry_after=None,
+        attempts=1,
+    ):
+        self.status_code = status_code
+        self.url = url
+        self.retry_after = retry_after
+        self.attempts = attempts
+
+        super().__init__(
+            f"AO3 returned HTTP {status_code} "
+            f"after {attempts} attempt(s) "
+            f"for {url}."
+        )
 
 
 def reset_ao3_transport_state():
@@ -201,23 +224,50 @@ def record_human_challenge():
     return _consecutive_human_challenges
 
 
+def parse_retry_after(value, now=None):
+    if not value:
+        return None
+
+    value = value.strip()
+
+    if value.isascii() and value.isdigit():
+        return int(value)
+
+    try:
+        retry_time = parsedate_to_datetime(value)
+
+        if retry_time.tzinfo is None:
+            retry_time = retry_time.replace(
+                tzinfo=timezone.utc
+            )
+
+        if now is None:
+            now = datetime.now(timezone.utc)
+
+        remaining = (
+            retry_time - now
+        ).total_seconds()
+
+        return max(0, ceil(remaining))
+
+    except (
+        ValueError,
+        TypeError,
+        OverflowError,
+    ):
+        return None
+
+
 def get_retry_delay(
     response,
     status_code,
 ):
-    retry_after = (
-        response.headers.get(
-            "Retry-After"
-        )
+    retry_after = parse_retry_after(
+        response.headers.get("Retry-After")
     )
 
-    if (
-        retry_after
-        and retry_after.isdigit()
-    ):
-        return int(
-            retry_after
-        )
+    if retry_after is not None:
+        return retry_after
 
     return RETRY_DELAYS.get(
         status_code,
@@ -531,24 +581,38 @@ def fetch_ao3_page(
 
                 continue
 
+                retry_after = parse_retry_after(
+                response.headers.get(
+                    "Retry-After"
+                )
+            )
+
             response.close()
 
-            raise RuntimeError(
-                "AO3 returned "
-                f"{status_code} after "
-                f"{max_attempts} attempts "
-                f"for {request_url}."
+            raise AO3HTTPError(
+                status_code=status_code,
+                url=request_url,
+                retry_after=retry_after,
+                attempts=attempt,
             )
 
         try:
             response.raise_for_status()
 
         except requests.RequestException as error:
+            retry_after = parse_retry_after(
+                response.headers.get(
+                    "Retry-After"
+                )
+            )
+
             response.close()
 
-            raise RuntimeError(
-                f"AO3 request failed for "
-                f"{request_url}: {error}"
+            raise AO3HTTPError(
+                status_code=status_code,
+                url=request_url,
+                retry_after=retry_after,
+                attempts=attempt,
             ) from error
 
         return response
@@ -1235,7 +1299,7 @@ def fetch_user_works(username):
             params=params,
             connect_timeout=15,
             read_timeout=60,
-            max_attempts=2,
+            max_attempts=1,
         )
 
         first_page = False
