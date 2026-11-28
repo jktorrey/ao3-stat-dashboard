@@ -1,11 +1,14 @@
-import json
+import errno
 import os
-import socket
-import time
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from pathlib import Path
+
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 
 PROJECT_DIR = (
@@ -17,8 +20,6 @@ LOCK_PATH = (
     / ".ao3_collection.lock"
 )
 
-STALE_LOCK_SECONDS = 60 * 60
-
 
 class CollectionAlreadyRunning(
     RuntimeError
@@ -26,86 +27,61 @@ class CollectionAlreadyRunning(
     pass
 
 
-def remove_stale_lock():
+def acquire_file_lock(handle):
+    handle.seek(0)
+
     try:
-        lock_age = (
-            time.time()
-            - LOCK_PATH.stat().st_mtime
+        if os.name == "nt":
+            msvcrt.locking(
+                handle.fileno(),
+                msvcrt.LK_NBLCK,
+                1,
+            )
+
+        else:
+            fcntl.flock(
+                handle.fileno(),
+                fcntl.LOCK_EX | fcntl.LOCK_NB,
+            )
+
+    except OSError as error:
+        if error.errno in (
+            errno.EACCES,
+            errno.EAGAIN,
+        ):
+            raise CollectionAlreadyRunning(
+                "An AO3 operation is already "
+                "in progress."
+            ) from error
+
+        raise
+
+
+def release_file_lock(handle):
+    handle.seek(0)
+
+    if os.name == "nt":
+        msvcrt.locking(
+            handle.fileno(),
+            msvcrt.LK_UNLCK,
+            1,
         )
 
-    except FileNotFoundError:
-        return
-
-    if lock_age < STALE_LOCK_SECONDS:
-        return
-
-    try:
-        LOCK_PATH.unlink()
-
-    except FileNotFoundError:
-        pass
+    else:
+        fcntl.flock(
+            handle.fileno(),
+            fcntl.LOCK_UN,
+        )
 
 
 @contextmanager
 def collection_lock():
-    remove_stale_lock()
+    with LOCK_PATH.open("a+b") as handle:
 
-    try:
-        file_descriptor = os.open(
-            LOCK_PATH,
-            (
-                os.O_CREAT
-                | os.O_EXCL
-                | os.O_WRONLY
-            ),
-            0o600,
-        )
-
-    except FileExistsError:
-        raise CollectionAlreadyRunning(
-            "An AO3 collection is already "
-            "in progress."
-        )
-
-    try:
-        lock_details = {
-            "pid": os.getpid(),
-            "hostname": socket.gethostname(),
-            "started_at": (
-                datetime.now(
-                    timezone.utc
-                ).isoformat()
-            ),
-        }
-
-        os.write(
-            file_descriptor,
-            (
-                json.dumps(
-                    lock_details
-                )
-                + "\n"
-            ).encode(
-                "utf-8"
-            ),
-        )
-
-        os.close(
-            file_descriptor
-        )
-
-        file_descriptor = None
-
-        yield
-
-    finally:
-        if file_descriptor is not None:
-            os.close(
-                file_descriptor
-            )
+        acquire_file_lock(handle)
 
         try:
-            LOCK_PATH.unlink()
+            yield
 
-        except FileNotFoundError:
-            pass
+        finally:
+            release_file_lock(handle)

@@ -10,9 +10,7 @@ from collector import (
 from database import (
     initialize_database,
     get_all_works,
-    get_work_by_ao3_id,
-    add_work,
-    save_snapshot,
+    register_work_with_snapshot,
     add_event,
     event_type_exists,
     chapter_event_exists,
@@ -355,33 +353,12 @@ def initialize_discovered_work(work):
         f'  Initializing "{title}"...'
     )
 
-    # Fetch the live work page before making
-    # any database changes. If AO3 is having
-    # trouble, we leave SQLite untouched and
-    # can simply discover the work again later.
+    # Retrieve required statistics before
+    # making any database changes.
     try:
         stats = fetch_work_stats(
-            url
-        )
-
-    except AO3HTTPError as error:
-        if (
-            error.status_code in (429, 503)
-            or error.retry_after is not None
-        ):
-            raise
-
-        print(
-            "    Could not retrieve "
-            "chapter metadata: "
-            f"{error}"
-        )
-
-        print(
-            "    The work will still be "
-            "added; historical chapter "
-            "events can be backfilled "
-            "later."
+            url,
+            max_attempts=1,
         )
 
     except Exception as error:
@@ -407,10 +384,29 @@ def initialize_discovered_work(work):
         and chapters_published > 1
     ):
         try:
-            chapters = (
-                fetch_chapter_metadata(
-                    url
-                )
+            chapters = fetch_chapter_metadata(
+                url,
+                max_attempts=1,
+            )
+
+        except AO3HTTPError as error:
+            if (
+                error.status_code in (429, 503)
+                or error.retry_after is not None
+            ):
+                raise
+
+            print(
+                "    Could not retrieve "
+                "chapter metadata: "
+                f"{error}"
+            )
+
+            print(
+                "    The work will still be "
+                "added; historical chapter "
+                "events can be backfilled "
+                "later."
             )
 
         except Exception as error:
@@ -427,40 +423,37 @@ def initialize_discovered_work(work):
                 "later."
             )
 
-    add_work(
-        ao3_work_id,
-        title,
-    )
-
-    saved_work = get_work_by_ao3_id(
-        ao3_work_id
-    )
-
-    if saved_work is None:
-        print(
-            "    Work was added, but could "
-            "not be read back from SQLite."
-        )
-
-        return False
-
-    work_id = saved_work[0]
-
     collected_at = datetime.now(
         timezone.utc
     )
 
-    save_snapshot(
-        work_id,
-        stats,
-        source="ao3_public",
-        collected_at=collected_at,
-    )
+    # Registration and initial snapshot
+    # must succeed or fail together.
+    try:
+        work_id = register_work_with_snapshot(
+            ao3_work_id=ao3_work_id,
+            title=title,
+            stats=stats,
+            source="ao3_public",
+            collected_at=collected_at,
+        )
+
+    except Exception as error:
+        print(
+            "    Could not register work "
+            "and initial snapshot: "
+            f"{error}"
+        )
+
+        raise
 
     print(
-        "    Initial snapshot saved."
+        "    Work registered and initial "
+        "snapshot saved."
     )
 
+    # Historical events are recoverable
+    # independently of work registration.
     try:
         events_created = (
             backfill_discovered_events(

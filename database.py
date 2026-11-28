@@ -179,21 +179,22 @@ def update_work(work_id, ao3_work_id, title):
     connection.close()
 
 
-def save_snapshot(
+def _insert_snapshot(
+    connection,
     work_id,
     stats,
     source="ao3_public",
     collected_at=None,
 ):
     if collected_at is None:
-        collected_at = datetime.now(timezone.utc)
+        collected_at = datetime.now(
+            timezone.utc
+        )
 
     if isinstance(collected_at, datetime):
         collected_at = collected_at.isoformat()
 
-    connection = sqlite3.connect(DATABASE_NAME)
-
-    connection.execute("""
+    cursor = connection.execute("""
         INSERT INTO snapshots (
             work_id,
             collected_at,
@@ -226,8 +227,72 @@ def save_snapshot(
         source,
     ))
 
-    connection.commit()
-    connection.close()
+    return cursor.lastrowid
+
+
+def save_snapshot(
+    work_id,
+    stats,
+    source="ao3_public",
+    collected_at=None,
+):
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection, connection:
+
+        _insert_snapshot(
+            connection=connection,
+            work_id=work_id,
+            stats=stats,
+            source=source,
+            collected_at=collected_at,
+        )
+
+
+def register_work_with_snapshot(
+    ao3_work_id,
+    title,
+    stats,
+    source="ao3_public",
+    collected_at=None,
+):
+    url = (
+        "https://archiveofourown.org"
+        f"/works/{ao3_work_id}"
+    )
+
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection, connection:
+
+        connection.execute(
+            "BEGIN IMMEDIATE"
+        )
+
+        cursor = connection.execute("""
+            INSERT INTO works (
+                ao3_work_id,
+                title,
+                url
+            )
+            VALUES (?, ?, ?)
+        """, (
+            ao3_work_id,
+            title,
+            url,
+        ))
+
+        work_id = cursor.lastrowid
+
+        _insert_snapshot(
+            connection=connection,
+            work_id=work_id,
+            stats=stats,
+            source=source,
+            collected_at=collected_at,
+        )
+
+    return work_id
 
 
 def get_snapshots_for_work(work_id):

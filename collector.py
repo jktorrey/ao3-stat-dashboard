@@ -749,6 +749,7 @@ def validate_work_stats(
 
 def fetch_work_stats(
     url,
+    max_attempts=None,
 ):
     work_id_match = re.search(
         r"/works/(\d+)",
@@ -778,7 +779,8 @@ def fetch_work_stats(
     )
 
     response = fetch_ao3_page(
-        request_url
+        request_url,
+        max_attempts=max_attempts,
     )
 
     try:
@@ -1128,7 +1130,10 @@ def parse_chapter_metadata(
     return chapters
 
 
-def fetch_chapter_metadata(url):
+def fetch_chapter_metadata(
+    url,
+    max_attempts=None,
+):
     base_url = (
         url.split(
             "?",
@@ -1159,7 +1164,8 @@ def fetch_chapter_metadata(url):
     )
 
     response = fetch_ao3_page(
-        navigate_url
+        navigate_url,
+        max_attempts=max_attempts,
     )
 
     try:
