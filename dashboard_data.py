@@ -2,7 +2,16 @@ import sqlite3
 from pathlib import Path
 import pandas as pd
 
-from database import DATABASE_NAME
+from database import (
+    DATABASE_NAME,
+    get_discovery_state,
+)
+
+from datetime import (
+    datetime,
+    timedelta,
+    timezone,
+)
 
 
 def get_work_count():
@@ -411,6 +420,77 @@ def get_work_events(work_id):
     return events
 
 
+def get_discovery_health(now=None):
+    from scheduled_collection import (
+        DISCOVERY_INTERVAL_HOURS,
+        parse_timestamp,
+    )
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    state = get_discovery_state()
+
+    retry_after = parse_timestamp(
+        state["discovery_retry_after"]
+    )
+
+    last_success = parse_timestamp(
+        state["last_successful_discovery"]
+    )
+
+    failure_count = state[
+        "discovery_failure_count"
+    ]
+
+    if retry_after is not None:
+        next_attempt = retry_after
+
+    elif last_success is not None:
+        next_attempt = (
+            last_success + timedelta(
+                hours=DISCOVERY_INTERVAL_HOURS
+            )
+        )
+
+    else:
+        next_attempt = None
+
+    if failure_count > 0:
+        if (
+            retry_after is not None
+            and now < retry_after
+        ):
+            status = "cooldown"
+
+        else:
+            status = "retry_due"
+
+    elif last_success is None:
+        status = "never_run"
+
+    elif (
+        next_attempt is not None
+        and now >= next_attempt
+    ):
+        status = "due"
+
+    else:
+        status = "healthy"
+
+    return {
+        **state,
+        "status": status,
+        "discovery_interval_hours":
+            DISCOVERY_INTERVAL_HOURS,
+        "next_discovery_attempt": (
+            next_attempt.isoformat()
+            if next_attempt is not None
+            else None
+        ),
+    }
+
+
 def get_system_health():
     connection = sqlite3.connect(
         DATABASE_NAME
@@ -590,4 +670,7 @@ def get_system_health():
 
         "latest_error":
             latest_error,
+
+        "discovery":
+            get_discovery_health(),
     }

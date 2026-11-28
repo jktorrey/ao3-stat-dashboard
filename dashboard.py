@@ -2057,7 +2057,120 @@ def render_snapshot_management(
             ] += 1
 
             st.rerun()
-            
+
+
+def render_discovery_health(health):
+    st.subheader("Work discovery")
+
+    status = health["status"]
+
+    if status == "healthy":
+        st.success(
+            "Last discovery completed successfully."
+        )
+
+    elif status == "due":
+        st.info(
+            "Discovery is due and will run on "
+            "the next scheduler wake-up."
+        )
+
+    elif status == "cooldown":
+        st.warning(
+            "Discovery failed and is currently "
+            "in retry cooldown."
+        )
+
+    elif status == "retry_due":
+        st.warning(
+            "Discovery retry is eligible and "
+            "awaiting the next scheduler wake-up."
+        )
+
+    else:
+        st.info(
+            "No successful discovery has "
+            "been recorded yet."
+        )
+
+    column1, column2 = st.columns(2)
+
+    with column1:
+        st.metric(
+            "Last successful discovery",
+            display_timestamp(
+                health["last_successful_discovery"]
+            ),
+        )
+
+    with column2:
+        st.metric(
+            "Last discovery attempt",
+            display_timestamp(
+                health["last_discovery_attempt"]
+            ),
+        )
+
+    column3, column4 = st.columns(2)
+
+    with column3:
+        next_attempt = health[
+            "next_discovery_attempt"
+        ]
+
+        st.metric(
+            "Next eligible attempt",
+            (
+                display_timestamp(next_attempt)
+                if next_attempt is not None
+                else "Next scheduler wake-up"
+            ),
+        )
+
+    with column4:
+        st.metric(
+            "Consecutive failures",
+            health["discovery_failure_count"],
+        )
+
+    st.caption(
+        "Configured discovery interval: "
+        f"{health['discovery_interval_hours']} hours"
+    )
+
+    last_error = health[
+        "last_discovery_error"
+    ]
+
+    if last_error:
+        if health["discovery_failure_count"] > 0:
+            error_label = (
+                "Latest discovery failure"
+            )
+
+        else:
+            error_label = (
+                "Previous discovery failure "
+                "(recovered)"
+            )
+
+        with st.expander(
+            error_label,
+            expanded=(
+                health["discovery_failure_count"] > 0
+            ),
+        ):
+            st.caption(
+                display_timestamp(
+                    health["last_discovery_failure"]
+                )
+            )
+
+            st.code(
+                last_error,
+                language="text",
+            )
+
 
 def render_system_health():
     from app_logging import (
@@ -2289,11 +2402,19 @@ def render_system_health():
 
         st.divider()
 
+        render_discovery_health(
+            health["discovery"]
+        )
+
+        st.divider()
+
         st.caption(
             "Run the normal AO3 collection "
-            "cycle immediately. This also "
-            "checks for new works and resets "
-            "the automatic collection interval."
+            "cycle immediately. Discovery will "
+            "also run unless its failure cooldown "
+            "is active. Successful statistics "
+            "collection resets the automatic "
+            "collection interval."
         )
 
         if st.button(
@@ -2391,24 +2512,69 @@ def render_system_health():
                     f"{saved} snapshots saved, "
                     f"{failed} failed, "
                     f"{events_created} events "
-                    "created. "
-                    f"{new_works} new works "
-                    f"found, {added} added."
+                    "created."
                 )
+
+                discovery_status = discovery_result.get(
+                    "status"
+                )
+
+                if discovery_status == "success":
+                    message += (
+                        " Discovery complete: "
+                        f"{new_works} new works found, "
+                        f"{added} added."
+                    )
+
+                elif discovery_status == "skipped":
+                    message += (
+                        " Discovery skipped because "
+                        "its cooldown is active."
+                    )
+
+                elif discovery_status == "partial":
+                    message += (
+                        " Discovery partially completed: "
+                        f"{new_works} new works found, "
+                        f"{added} added. "
+                        "Remaining discovery deferred."
+                    )
+
+                elif discovery_status == "failed":
+                    message += (
+                        " Discovery failed; "
+                        "retry cooldown is active."
+                    )
+
+                else:
+                    message += (
+                        " Discovery outcome unavailable."
+                    )
+
+                if result.get("collection") is None:
+                    notice_type = "error"
+
+                    message = (
+                        "Statistics collection did not "
+                        "return a result. " + message
+                    )
+
+                elif failed > 0 and saved == 0:
+                    notice_type = "error"
+
+                elif (
+                    failed > 0
+                    or discovery_status != "success"
+                ):
+                    notice_type = "warning"
+
+                else:
+                    notice_type = "success"
 
                 logger.info(
                     "Manual dashboard "
-                    f"{message.lower()}"
+                    f"{message}"
                 )
-
-                if failed == 0:
-                    notice_type = "success"
-
-                elif saved ==0:
-                    notice_type = "error"
-
-                else:
-                    notice_type = "warning"
 
                 st.session_state[
                     "collection_notice"

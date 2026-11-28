@@ -581,7 +581,7 @@ def fetch_ao3_page(
 
                 continue
 
-                retry_after = parse_retry_after(
+            retry_after = parse_retry_after(
                 response.headers.get(
                     "Retry-After"
                 )

@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from collector import (
+    AO3HTTPError,
     fetch_user_works,
     fetch_work_stats,
     fetch_chapter_metadata,
@@ -15,11 +16,130 @@ from database import (
     add_event,
     event_type_exists,
     chapter_event_exists,
+    get_discovery_state,
+    record_discovery_attempt,
+    record_discovery_success,
+    record_discovery_failure,
 )
 
+from collection_lock import (
+    CollectionAlreadyRunning,
+    collection_lock,
+)
+
+from collector import reset_ao3_transport_state
+from browser_fetch import close_browser_session
 
 AO3_USERNAME = "like_a_ghoulboss"
 
+
+DISCOVERY_INITIAL_BACKOFF_SECONDS = 3600
+DISCOVERY_MAX_BACKOFF_SECONDS = 86400
+
+
+def calculate_discovery_retry_after(
+    failure_count,
+    server_retry_after=None,
+    now=None,
+):
+    if now is None:
+        now = datetime.now(timezone.utc)
+
+    exponent = min(
+        max(failure_count - 1, 0),
+        5,
+    )
+
+    delay = min(
+        DISCOVERY_INITIAL_BACKOFF_SECONDS
+        * (2 ** exponent),
+        DISCOVERY_MAX_BACKOFF_SECONDS,
+    )
+
+    if server_retry_after is not None:
+        delay = max(
+            delay,
+            server_retry_after,
+        )
+
+    return now + timedelta(seconds=delay)
+
+
+def discovery_result(
+    status,
+    found=0,
+    new=0,
+    added=0,
+    failed=0,
+    error=None,
+    retry_after=None,
+):
+    if isinstance(retry_after, datetime):
+        retry_after = retry_after.isoformat()
+
+    return {
+        "status": status,
+        "found": found,
+        "new": new,
+        "added": added,
+        "failed": failed,
+        "error": error,
+        "retry_after": retry_after,
+    }
+
+
+def handle_discovery_failure(
+    error,
+    status="failed",
+    found=0,
+    new=0,
+    added=0,
+    failed=0,
+):
+    state = get_discovery_state()
+
+    failure_count = (
+        state["discovery_failure_count"] + 1
+    )
+
+    server_retry_after = getattr(
+        error,
+        "retry_after",
+        None,
+    )
+
+    now = datetime.now(timezone.utc)
+
+    retry_after = calculate_discovery_retry_after(
+        failure_count,
+        server_retry_after=server_retry_after,
+        now=now,
+    )
+
+    record_discovery_failure(
+        error=error,
+        retry_after=retry_after,
+        timestamp=now,
+    )
+
+    print()
+    print(f"Discovery {status}: {error}")
+    print(f"Consecutive failures: {failure_count}")
+    print(
+        "Next eligible discovery attempt: "
+        f"{retry_after.isoformat()}"
+    )
+    print()
+
+    return discovery_result(
+        status=status,
+        found=found,
+        new=new,
+        added=added,
+        failed=failed,
+        error=str(error),
+        retry_after=retry_after,
+    )
 
 def backfill_discovered_events(
     work_id,
@@ -244,6 +364,26 @@ def initialize_discovered_work(work):
             url
         )
 
+    except AO3HTTPError as error:
+        if (
+            error.status_code in (429, 503)
+            or error.retry_after is not None
+        ):
+            raise
+
+        print(
+            "    Could not retrieve "
+            "chapter metadata: "
+            f"{error}"
+        )
+
+        print(
+            "    The work will still be "
+            "added; historical chapter "
+            "events can be backfilled "
+            "later."
+        )
+
     except Exception as error:
         print(
             "    Could not retrieve initial "
@@ -254,7 +394,7 @@ def initialize_discovered_work(work):
             "    Work was not added."
         )
 
-        return False
+        raise
 
     chapters = []
 
@@ -357,6 +497,34 @@ def initialize_discovered_work(work):
 def discover_and_add_new_works():
     initialize_database()
 
+    state = get_discovery_state()
+    now = datetime.now(timezone.utc)
+
+    retry_after = state["discovery_retry_after"]
+
+    if retry_after is not None:
+        retry_time = datetime.fromisoformat(
+            retry_after
+        )
+
+        if now < retry_time:
+            print(
+                "Discovery skipped: "
+                "failure cooldown is active."
+            )
+
+            print(
+                "Next eligible discovery attempt: "
+                f"{retry_time.isoformat()}"
+            )
+
+            return discovery_result(
+                status="skipped",
+                retry_after=retry_time,
+            )
+
+    record_discovery_attempt(now)
+
     print(
         f"Checking AO3 works for "
         f"{AO3_USERNAME}..."
@@ -368,39 +536,38 @@ def discover_and_add_new_works():
             AO3_USERNAME
         )
 
-    except Exception as error:
-        print(
-            f"Discovery failed: {error}"
-        )
-        print()
+        tracked_works = get_all_works()
 
-        return {
-            "found": 0,
-            "new": 0,
-            "added": 0,
-            "failed": 0,
+        tracked_ids = {
+            int(work[1])
+            for work in tracked_works
         }
 
-    tracked_works = get_all_works()
+        new_works = [
+            work
+            for work in ao3_works
+            if work["ao3_work_id"]
+            not in tracked_ids
+        ]
 
-    tracked_ids = {
-        int(work[1])
-        for work in tracked_works
-    }
+        already_tracked = [
+            work
+            for work in ao3_works
+            if work["ao3_work_id"]
+            in tracked_ids
+        ]
 
-    new_works = [
-        work
-        for work in ao3_works
-        if work["ao3_work_id"]
-        not in tracked_ids
-    ]
+        # An empty public listing is unexpected
+        # when public works are already tracked.
+        # Do not record it as a healthy discovery.
+        if not ao3_works and tracked_works:
+            raise RuntimeError(
+                "AO3 returned zero parsed works "
+                "despite existing tracked works."
+            )
 
-    already_tracked = [
-        work
-        for work in ao3_works
-        if work["ao3_work_id"]
-        in tracked_ids
-    ]
+    except Exception as error:
+        return handle_discovery_failure(error)
 
     print(
         f"AO3 works found: "
@@ -419,75 +586,91 @@ def discover_and_add_new_works():
 
     if not new_works:
         print()
-        print(
-            "No new works found."
-        )
+        print("No new works found.")
         print()
 
-        return {
-            "found": len(ao3_works),
-            "new": 0,
-            "added": 0,
-            "failed": 0,
-        }
+        record_discovery_success()
+
+        return discovery_result(
+            status="success",
+            found=len(ao3_works),
+        )
 
     print()
     print("NEW:")
     print()
 
     for work in new_works:
-        print(
-            f"  {work['title']}"
-        )
-
-        print(
-            "    Work ID: "
-            f"{work['ao3_work_id']}"
-        )
+        print(f"  {work['title']}")
+        print(f"    Work ID: {work['ao3_work_id']}")
 
     print()
-    print(
-        "Initializing new works..."
-    )
+    print("Initializing new works...")
 
     added = 0
-    failed = 0
 
     for work in new_works:
-        success = initialize_discovered_work(
-            work
-        )
+        try:
+            success = initialize_discovered_work(
+                work
+            )
 
-        if success:
+            if not success:
+                raise RuntimeError(
+                    "Could not initialize "
+                    f"{work['title']}."
+                )
+
             added += 1
 
-        else:
-            failed += 1
+        except Exception as error:
+            # Stop making discovery requests
+            # after an initialization failure.
+            return handle_discovery_failure(
+                error,
+                status="partial",
+                found=len(ao3_works),
+                new=len(new_works),
+                added=added,
+                failed=1,
+            )
+
+    record_discovery_success()
 
     print()
     print("Discovery complete.")
-    print(
-        f"  New works found: "
-        f"{len(new_works)}"
-    )
-    print(
-        f"  Added: {added}"
-    )
-    print(
-        f"  Failed: {failed}"
-    )
+    print(f"  New works found: {len(new_works)}")
+    print(f"  Added: {added}")
+    print("  Failed: 0")
     print()
 
-    return {
-        "found": len(ao3_works),
-        "new": len(new_works),
-        "added": added,
-        "failed": failed,
-    }
+    return discovery_result(
+        status="success",
+        found=len(ao3_works),
+        new=len(new_works),
+        added=added,
+    )
 
 
 def main():
-    discover_and_add_new_works()
+    try:
+        with collection_lock():
+            reset_ao3_transport_state()
+
+            try:
+                return discover_and_add_new_works()
+
+            finally:
+                close_browser_session()
+
+    except CollectionAlreadyRunning:
+        print(
+            "Discovery skipped because "
+            "another AO3 operation "
+            "is already in progress."
+        )
+
+        return None
 
 
 if __name__ == "__main__":
