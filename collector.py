@@ -401,6 +401,164 @@ def fetch_browser_fallback(
     return page
 
 
+def log_ao3_search_response(response, elapsed_seconds):
+    prefix = "  AO3 discovery HTTP"
+
+    print(
+        f"{prefix}: "
+        f"status={response.status_code}, "
+        f"elapsed={elapsed_seconds:.2f}s"
+    )
+
+    header_names = (
+        "Server",
+        "CF-Ray",
+        "CF-Mitigated",
+        "Retry-After",
+        "Content-Type",
+    )
+
+    for name in header_names:
+        value = response.headers.get(name)
+
+        if value is None:
+            value = "not present"
+
+        print(
+            f"{prefix}: "
+            f"{name}={str(value)[:200]!r}"
+        )
+
+    body = response.text
+
+    if not isinstance(body, str):
+        print(f"{prefix}: response body unavailable")
+        return
+
+    print(f"{prefix}: body_chars={len(body)}")
+
+    # Limit the amount of HTML inspected for diagnostics.
+    sample = body[:200_000]
+
+    soup = BeautifulSoup(sample, "html.parser")
+
+    title = (
+        soup.title.get_text(" ", strip=True)
+        if soup.title
+        else "NONE"
+    )
+
+    print(f"{prefix}: page_title={title[:160]!r}")
+
+    visible_text = soup.get_text(
+        " ",
+        strip=True,
+    ).casefold()
+
+    searchable_text = (
+        sample.casefold() + " " + visible_text
+    )
+
+    markers = {
+        "cloudflare_challenge": (
+            "cf-chl",
+            "just a moment",
+            "verify you are human",
+            "attention required",
+        ),
+        "consent_prompt": (
+            "i agree/consent to these terms",
+            "i have read & understood the 2024 terms",
+        ),
+        "service_unavailable": (
+            "service unavailable",
+            "temporarily unavailable",
+        ),
+        "rate_limit": (
+            "too many requests",
+            "rate limit exceeded",
+            "retry later",
+        ),
+    }
+
+    detected = [
+        name
+        for name, phrases in markers.items()
+        if any(
+            phrase in searchable_text
+            for phrase in phrases
+        )
+    ]
+
+    print(
+        f"{prefix}: body_markers="
+        f"{', '.join(detected) or 'none'}"
+    )
+
+    work_count = len(
+        soup.select("li.work.blurb")
+    )
+
+    print(
+        f"{prefix}: "
+        f"sample_work_blurbs={work_count}"
+    )
+
+
+def request_ao3_http_page(request_url, timeout):
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(request_url)
+
+    is_discovery_search = (
+        parts.hostname == "archiveofourown.org"
+        and parts.path.rstrip("/") == "/works/search"
+    )
+
+    started_at = time.monotonic()
+
+    try:
+        response = requests.get(
+            request_url,
+            headers=HEADERS,
+            timeout=timeout,
+        )
+
+    except requests.RequestException as error:
+        if is_discovery_search:
+            elapsed = (
+                time.monotonic() - started_at
+            )
+
+            print(
+                "  AO3 discovery HTTP: "
+                f"exception={type(error).__name__}, "
+                f"elapsed={elapsed:.2f}s"
+            )
+
+        raise
+
+    if is_discovery_search:
+        elapsed = time.monotonic() - started_at
+
+        try:
+            log_ao3_search_response(
+                response,
+                elapsed,
+            )
+
+        except Exception as error:
+            # Diagnostics must never change the
+            # outcome of an HTTP request.
+            print(
+                "  AO3 discovery HTTP: "
+                "diagnostics unavailable "
+                f"({type(error).__name__})"
+            )
+
+    return response
+
+
 def fetch_ao3_page(
     url,
     params=None,
@@ -415,11 +573,6 @@ def fetch_ao3_page(
         params=params,
     )
 
-    # Once headed Chromium succeeds during
-    # a cycle, keep using that same browser
-    # session instead of repeatedly trying
-    # the HTTP path that already returned
-    # 525/526.
     if _browser_fallback_active:
         return fetch_browser_fallback(
             request_url
@@ -444,9 +597,7 @@ def fetch_ao3_page(
         )
 
     if max_attempts is None:
-        max_attempts = (
-            MAX_ATTEMPTS
-        )
+        max_attempts = MAX_ATTEMPTS
 
     last_error = None
 
@@ -459,9 +610,8 @@ def fetch_ao3_page(
         )
 
         try:
-            response = requests.get(
+            response = request_ao3_http_page(
                 request_url,
-                headers=HEADERS,
                 timeout=(
                     connect_timeout,
                     read_timeout,
@@ -481,7 +631,6 @@ def fetch_ao3_page(
                 )
 
                 time.sleep(30)
-
                 continue
 
             raise RuntimeError(
@@ -495,19 +644,12 @@ def fetch_ao3_page(
                 f"{request_url}: {error}"
             ) from error
 
-        status_code = (
-            response.status_code
-        )
+        status_code = response.status_code
 
-        if (
-            status_code
-            in SSL_ERROR_STATUSES
-        ):
-            message = (
-                record_ssl_failure(
-                    status_code,
-                    response,
-                )
+        if status_code in SSL_ERROR_STATUSES:
+            message = record_ssl_failure(
+                status_code,
+                response,
             )
 
             response.close()
@@ -521,10 +663,8 @@ def fetch_ao3_page(
                 )
 
                 try:
-                    return (
-                        fetch_browser_fallback(
-                            request_url
-                        )
+                    return fetch_browser_fallback(
+                        request_url
                     )
 
                 except AO3TransportUnavailable as error:
@@ -545,25 +685,15 @@ def fetch_ao3_page(
                 message
             )
 
-        # Any ordinary response means the
-        # direct Cloudflare -> AO3 path is
-        # currently alive.
         reset_ssl_failure_count()
 
-        if (
-            status_code
-            in RETRYABLE_STATUSES
-        ):
-            last_error = (
-                f"HTTP {status_code}"
-            )
+        if status_code in RETRYABLE_STATUSES:
+            last_error = f"HTTP {status_code}"
 
             if attempt < max_attempts:
-                retry_delay = (
-                    get_retry_delay(
-                        response,
-                        status_code,
-                    )
+                retry_delay = get_retry_delay(
+                    response,
+                    status_code,
                 )
 
                 print(
@@ -575,10 +705,7 @@ def fetch_ao3_page(
 
                 response.close()
 
-                time.sleep(
-                    retry_delay
-                )
-
+                time.sleep(retry_delay)
                 continue
 
             retry_after = parse_retry_after(
