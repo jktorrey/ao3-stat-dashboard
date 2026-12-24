@@ -437,10 +437,39 @@ def log_ao3_search_response(response, elapsed_seconds):
 
     print(f"{prefix}: body_chars={len(body)}")
 
-    # Limit the amount of HTML inspected for diagnostics.
+    content_type = (
+        str(
+            response.headers.get(
+                "Content-Type", ""
+            ) or ""
+        )
+        .split(";", 1)[0]
+        .strip()
+        .casefold()
+    )
+
+    # Capture bounded plain-text error responses.
+    if (
+        response.status_code in (429, 503)
+        and content_type == "text/plain"
+    ):
+        preview_limit = 512
+        preview = body[:preview_limit]
+        truncated = len(body) > preview_limit
+
+        print(
+            f"{prefix}: "
+            f"error_body={preview!r}, "
+            f"truncated={truncated}"
+        )
+
+    # Preserve existing HTML diagnostics.
     sample = body[:200_000]
 
-    soup = BeautifulSoup(sample, "html.parser")
+    soup = BeautifulSoup(
+        sample,
+        "html.parser",
+    )
 
     title = (
         soup.title.get_text(" ", strip=True)
@@ -448,7 +477,10 @@ def log_ao3_search_response(response, elapsed_seconds):
         else "NONE"
     )
 
-    print(f"{prefix}: page_title={title[:160]!r}")
+    print(
+        f"{prefix}: "
+        f"page_title={title[:160]!r}"
+    )
 
     visible_text = soup.get_text(
         " ",
@@ -456,7 +488,9 @@ def log_ao3_search_response(response, elapsed_seconds):
     ).casefold()
 
     searchable_text = (
-        sample.casefold() + " " + visible_text
+        sample.casefold()
+        + " "
+        + visible_text
     )
 
     markers = {
