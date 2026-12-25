@@ -286,15 +286,27 @@ class AtomicRegistrationTests(unittest.TestCase):
         )
 
     def test_discovery_database_failure_records_cooldown(self):
-        self.install_snapshot_failure_trigger()
+        with closing(
+            sqlite3.connect(self.db_path)
+        ) as connection, connection:
+
+            connection.execute("""
+                CREATE TRIGGER fail_work_insert
+                BEFORE INSERT ON works
+                BEGIN
+                    SELECT RAISE(
+                        ABORT,
+                        'Simulated work insertion failure'
+                    );
+                END;
+            """)
 
         with patch(
             "discovery.fetch_user_works",
             return_value=[self.work],
         ), patch(
-            "discovery.fetch_work_stats",
-            return_value=self.stats,
-        ):
+            "collector.fetch_ao3_page",
+        ) as mock_stats:
 
             result = (
                 discovery.discover_and_add_new_works()
@@ -310,8 +322,13 @@ class AtomicRegistrationTests(unittest.TestCase):
             0,
         )
 
+        self.assertEqual(
+            result["failed"],
+            1,
+        )
+
         self.assertIn(
-            "Simulated snapshot insertion failure",
+            "Simulated work insertion failure",
             result["error"],
         )
 
@@ -345,18 +362,12 @@ class AtomicRegistrationTests(unittest.TestCase):
             state["last_successful_discovery"]
         )
 
+        mock_stats.assert_not_called()
+
     def test_event_failure_preserves_registration(self):
         with patch(
             "discovery.fetch_user_works",
             return_value=[self.work],
-        ), patch(
-            "discovery.fetch_work_stats",
-            return_value=self.stats,
-        ), patch(
-            "discovery.backfill_discovered_events",
-            side_effect=RuntimeError(
-                "Simulated event failure"
-            ),
         ):
 
             result = (
@@ -380,7 +391,58 @@ class AtomicRegistrationTests(unittest.TestCase):
 
         self.assertEqual(
             self.count_rows("snapshots"),
+            0,
+        )
+
+        saved_work = database.get_work_by_ao3_id(
+            self.work["ao3_work_id"]
+        )
+
+        work_id = saved_work[0]
+
+        database.save_snapshot(
+            work_id=work_id,
+            stats=self.stats,
+            source="ao3_public",
+            collected_at=self.now,
+        )
+
+        with patch(
+            "discovery.backfill_discovered_events",
+            side_effect=RuntimeError(
+                "Simulated event failure"
+            ),
+        ):
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "Simulated event failure",
+            ):
+                discovery.backfill_pending_discovery_events(
+                    work_id,
+                    self.work["url"],
+                    self.stats,
+                )
+
+        self.assertEqual(
+            self.count_rows("works"),
             1,
+        )
+
+        self.assertEqual(
+            self.count_rows("snapshots"),
+            1,
+        )
+
+        self.assertEqual(
+            self.count_rows("events"),
+            0,
+        )
+
+        self.assertTrue(
+            database.is_discovery_backfill_pending(
+                work_id
+            )
         )
 
 

@@ -35,12 +35,13 @@ class DiscoveryWorkflowTests(unittest.TestCase):
         self.mock_fetch = self.fetch_patch.start()
         self.addCleanup(self.fetch_patch.stop)
 
-        self.init_patch = patch(
-            "discovery.initialize_discovered_work"
+        self.register_patch = patch(
+            "discovery.register_discovered_works",
+            wraps=database.register_discovered_works,
         )
 
-        self.mock_init = self.init_patch.start()
-        self.addCleanup(self.init_patch.stop)
+        self.mock_register = self.register_patch.start()
+        self.addCleanup(self.register_patch.stop)
 
         self.now = datetime.now(timezone.utc)
 
@@ -55,9 +56,7 @@ class DiscoveryWorkflowTests(unittest.TestCase):
         self.mock_fetch.return_value = [self.work]
 
     def test_backoff_progression(self):
-        expected_hours = [
-            1, 2, 4, 8, 16, 24, 24
-        ]
+        expected_hours = [1, 2, 4, 8, 16, 24, 24]
 
         for count, hours in enumerate(
             expected_hours, start=1
@@ -107,6 +106,7 @@ class DiscoveryWorkflowTests(unittest.TestCase):
         self.mock_fetch.side_effect = AO3HTTPError(
             status_code=429,
             url="https://archiveofourown.org/works/search",
+            retry_after=7200,
         )
 
         result = discovery.discover_and_add_new_works()
@@ -118,8 +118,13 @@ class DiscoveryWorkflowTests(unittest.TestCase):
             state["discovery_failure_count"], 1
         )
 
-        self.assertIsNotNone(
+        retry = datetime.fromisoformat(
             state["discovery_retry_after"]
+        )
+
+        self.assertGreaterEqual(
+            retry,
+            self.now + timedelta(hours=2),
         )
 
         self.assertIsNotNone(
@@ -130,7 +135,7 @@ class DiscoveryWorkflowTests(unittest.TestCase):
             state["last_successful_discovery"]
         )
 
-        self.mock_init.assert_not_called()
+        self.mock_register.assert_not_called()
 
     def test_active_cooldown_skips_request(self):
         database.record_discovery_failure(
@@ -150,7 +155,7 @@ class DiscoveryWorkflowTests(unittest.TestCase):
         self.assertEqual(before, after)
 
         self.mock_fetch.assert_not_called()
-        self.mock_init.assert_not_called()
+        self.mock_register.assert_not_called()
 
     def test_recovery_resets_cooldown(self):
         database.add_work(123, "Test Work")
@@ -181,11 +186,9 @@ class DiscoveryWorkflowTests(unittest.TestCase):
         )
 
         self.mock_fetch.assert_called_once()
-        self.mock_init.assert_not_called()
+        self.mock_register.assert_not_called()
 
     def test_successful_new_work(self):
-        self.mock_init.return_value = True
-
         result = discovery.discover_and_add_new_works()
 
         self.assertEqual(result["status"], "success")
@@ -194,15 +197,13 @@ class DiscoveryWorkflowTests(unittest.TestCase):
         self.assertEqual(result["added"], 1)
         self.assertEqual(result["failed"], 0)
 
-        self.mock_init.assert_called_once_with(
-            self.work
+        self.mock_register.assert_called_once_with(
+            [self.work]
         )
 
-    def test_initialization_failure(self):
-        self.mock_init.side_effect = AO3HTTPError(
-            status_code=429,
-            url=self.work["url"],
-            retry_after=7200,
+    def test_registration_failure(self):
+        self.mock_register.side_effect = RuntimeError(
+            "Simulated database registration failure"
         )
 
         result = discovery.discover_and_add_new_works()
@@ -217,16 +218,20 @@ class DiscoveryWorkflowTests(unittest.TestCase):
             state["discovery_failure_count"], 1
         )
 
-        retry = datetime.fromisoformat(
+        self.assertIsNotNone(
             state["discovery_retry_after"]
         )
 
-        self.assertGreaterEqual(
-            retry,
-            self.now + timedelta(hours=2),
+        self.assertIsNone(
+            state["last_successful_discovery"]
         )
 
-    def test_failure_stops_initializing_works(self):
+        self.assertEqual(
+            database.get_all_works(),
+            [],
+        )
+
+    def test_multiple_new_works_registered_together(self):
         second_work = {
             "ao3_work_id": 456,
             "title": "Second Work",
@@ -240,17 +245,22 @@ class DiscoveryWorkflowTests(unittest.TestCase):
             second_work,
         ]
 
-        self.mock_init.side_effect = AO3HTTPError(
-            status_code=429,
-            url=self.work["url"],
-        )
-
         result = discovery.discover_and_add_new_works()
 
-        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["status"], "success")
         self.assertEqual(result["new"], 2)
+        self.assertEqual(result["added"], 2)
+        self.assertEqual(result["failed"], 0)
 
-        self.mock_init.assert_called_once()
+        self.mock_register.assert_called_once_with([
+            self.work,
+            second_work,
+        ])
+
+        self.assertEqual(
+            len(database.get_all_works()),
+            2,
+        )
 
     def test_unexpected_empty_listing(self):
         database.add_work(123, "Test Work")
@@ -266,6 +276,8 @@ class DiscoveryWorkflowTests(unittest.TestCase):
             result["error"],
         )
 
+        self.mock_register.assert_not_called()
+
     def test_timeout_records_failure(self):
         self.mock_fetch.side_effect = RuntimeError(
             "Simulated read timeout"
@@ -280,7 +292,7 @@ class DiscoveryWorkflowTests(unittest.TestCase):
             result["error"],
         )
 
-        self.mock_init.assert_not_called()
+        self.mock_register.assert_not_called()
 
 
 if __name__ == "__main__":

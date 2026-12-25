@@ -1,16 +1,14 @@
 from datetime import datetime, timedelta, timezone
 
 from collector import (
-    AO3HTTPError,
     fetch_user_works,
-    fetch_work_stats,
     fetch_chapter_metadata,
 )
 
 from database import (
     initialize_database,
     get_all_works,
-    register_work_with_snapshot,
+    register_discovered_works,
     add_event,
     event_type_exists,
     chapter_event_exists,
@@ -18,6 +16,10 @@ from database import (
     record_discovery_attempt,
     record_discovery_success,
     record_discovery_failure,
+    is_discovery_backfill_pending,
+    mark_discovery_backfill_complete,
+    get_discovery_backfill_retry_after,
+    set_discovery_backfill_retry_after,
 )
 
 from collection_lock import (
@@ -146,9 +148,7 @@ def backfill_discovered_events(
 ):
     events_created = 0
 
-    published_date = stats.get(
-        "published_date"
-    )
+    published_date = stats.get("published_date")
 
     if (
         published_date
@@ -163,8 +163,8 @@ def backfill_discovered_events(
             event_type="work_published",
             description=(
                 "Publication date retrieved "
-                "from AO3 when the work was "
-                "first discovered."
+                "from AO3 during historical "
+                "event backfill."
             ),
             source="ao3_backfill",
             date_source="ao3_published",
@@ -183,10 +183,7 @@ def backfill_discovered_events(
             "chapter_number"
         )
 
-        if (
-            chapter_number is None
-            or chapter_number == 1
-        ):
+        if chapter_number is None or chapter_number == 1:
             continue
 
         if chapter_event_exists(
@@ -195,30 +192,21 @@ def backfill_discovered_events(
         ):
             continue
 
-        chapter_date = chapter.get(
-            "published_date"
-        )
+        chapter_date = chapter.get("published_date")
 
         if not chapter_date:
             continue
 
-        chapter_title = chapter.get(
-            "title"
+        chapter_title = chapter.get("title")
+
+        description = (
+            "Publication date retrieved from AO3 "
+            "during historical event backfill."
         )
 
         if chapter_title:
             description = (
-                f"{chapter_title} — "
-                "Publication date retrieved "
-                "from AO3 when the work was "
-                "first discovered."
-            )
-
-        else:
-            description = (
-                "Publication date retrieved "
-                "from AO3 when the work was "
-                "first discovered."
+                f"{chapter_title} — {description}"
             )
 
         add_event(
@@ -243,21 +231,14 @@ def backfill_discovered_events(
         "chapters_published"
     )
 
-    chapters_total = stats.get(
-        "chapters_total"
-    )
+    chapters_total = stats.get("chapters_total")
 
     work_is_complete = (
         chapters_published is not None
         and chapters_total is not None
-        and chapters_published
-        == chapters_total
+        and chapters_published == chapters_total
     )
 
-    # A one-chapter work is already represented
-    # by its publication event. A separate
-    # completion marker would add no useful
-    # information to the chart.
     should_add_completion = (
         work_is_complete
         and chapters_published > 1
@@ -268,52 +249,25 @@ def backfill_discovered_events(
     )
 
     if should_add_completion:
-        completed_date = stats.get(
+        completion_date = stats.get(
             "completed_date"
         )
 
-        date_source = None
+        date_source = "ao3_completed"
 
-        if completed_date:
-            completion_date = (
-                completed_date
-            )
-
-            date_source = (
-                "ao3_completed"
-            )
-
-        else:
-            final_chapter = None
-
+        if not completion_date:
             for chapter in chapters:
                 if (
-                    chapter.get(
-                        "chapter_number"
-                    )
+                    chapter.get("chapter_number")
                     == chapters_published
+                    and chapter.get("published_date")
                 ):
-                    final_chapter = chapter
-                    break
-
-            if (
-                final_chapter is not None
-                and final_chapter.get(
-                    "published_date"
-                )
-            ):
-                completion_date = (
-                    final_chapter[
+                    completion_date = chapter[
                         "published_date"
                     ]
-                )
 
-                date_source = (
-                    "ao3_chapter_date"
-                )
-
-            else:
-                completion_date = None
+                    date_source = "ao3_chapter_date"
+                    break
 
         if completion_date:
             add_event(
@@ -322,8 +276,8 @@ def backfill_discovered_events(
                 event_type="work_completed",
                 description=(
                     "Completion date retrieved "
-                    "from AO3 when the work was "
-                    "first discovered."
+                    "from AO3 during historical "
+                    "event backfill."
                 ),
                 source="ao3_backfill",
                 date_source=date_source,
@@ -340,151 +294,177 @@ def backfill_discovered_events(
     return events_created
 
 
-def initialize_discovered_work(work):
-    ao3_work_id = work[
-        "ao3_work_id"
-    ]
+def backfill_pending_discovery_events(
+    work_id,
+    url,
+    stats,
+):
+    if not is_discovery_backfill_pending(work_id):
+        return 0
 
-    title = work["title"]
-    url = work["url"]
-
-    print()
-    print(
-        f'  Initializing "{title}"...'
-    )
-
-    # Retrieve required statistics before
-    # making any database changes.
-    try:
-        stats = fetch_work_stats(
-            url,
-            max_attempts=1,
-        )
-
-    except Exception as error:
-        print(
-            "    Could not retrieve initial "
-            f"stats: {error}"
-        )
-
-        print(
-            "    Work was not added."
-        )
-
-        raise
-
-    chapters = []
+    print("  Processing deferred historical events...")
 
     chapters_published = stats.get(
         "chapters_published"
     )
 
-    if (
-        chapters_published is not None
+    chapters_total = stats.get("chapters_total")
+
+    valid_chapter_count = (
+        isinstance(chapters_published, int)
+        and chapters_published >= 1
+    )
+
+    expected_chapters = (
+        range(2, chapters_published + 1)
+        if valid_chapter_count
+        else range(0)
+    )
+
+    completion_required = (
+        valid_chapter_count
         and chapters_published > 1
+        and chapters_total is not None
+        and chapters_published == chapters_total
+    )
+
+    missing_chapter_events = any(
+        not chapter_event_exists(
+            work_id,
+            chapter_number,
+        )
+        for chapter_number in expected_chapters
+    )
+
+    completion_needs_metadata = (
+        completion_required
+        and not event_type_exists(
+            work_id,
+            "work_completed",
+        )
+        and not stats.get("completed_date")
+    )
+
+    metadata_required = (
+        missing_chapter_events
+        or completion_needs_metadata
+    )
+
+    chapters = []
+
+    if metadata_required:
+        retry_after = (
+            get_discovery_backfill_retry_after(
+                work_id
+            )
+        )
+
+        now = datetime.now(timezone.utc)
+
+        if retry_after is not None and now < retry_after:
+            print(
+                "    Chapter metadata retry "
+                "cooldown is active."
+            )
+
+            print(
+                "    Next eligible attempt: "
+                f"{retry_after.isoformat()}"
+            )
+
+        else:
+            try:
+                chapters = fetch_chapter_metadata(
+                    url,
+                    max_attempts=1,
+                )
+
+                chapters = [
+                    chapter
+                    for chapter in chapters
+                    if chapter.get("chapter_number")
+                    in expected_chapters
+                ]
+
+            except Exception as error:
+                print(
+                    "    Historical chapter metadata "
+                    f"unavailable: {error}"
+                )
+
+                chapters = []
+
+                server_retry_after = getattr(
+                    error,
+                    "retry_after",
+                    None,
+                )
+
+                if (
+                    server_retry_after is not None
+                    and server_retry_after > 0
+                ):
+                    retry_after = (
+                        datetime.now(timezone.utc)
+                        + timedelta(
+                            seconds=server_retry_after
+                        )
+                    )
+
+                    set_discovery_backfill_retry_after(
+                        work_id,
+                        retry_after,
+                    )
+
+    events_created = backfill_discovered_events(
+        work_id,
+        stats,
+        chapters,
+    )
+
+    publication_exists = event_type_exists(
+        work_id,
+        "work_published",
+    )
+
+    all_chapter_events_exist = all(
+        chapter_event_exists(
+            work_id,
+            chapter_number,
+        )
+        for chapter_number in expected_chapters
+    )
+
+    completion_exists = (
+        not completion_required
+        or event_type_exists(
+            work_id,
+            "work_completed",
+        )
+    )
+
+    if (
+        valid_chapter_count
+        and publication_exists
+        and all_chapter_events_exist
+        and completion_exists
     ):
-        try:
-            chapters = fetch_chapter_metadata(
-                url,
-                max_attempts=1,
-            )
-
-        except AO3HTTPError as error:
-            if (
-                error.status_code in (429, 503)
-                or error.retry_after is not None
-            ):
-                raise
-
-            print(
-                "    Could not retrieve "
-                "chapter metadata: "
-                f"{error}"
-            )
-
-            print(
-                "    The work will still be "
-                "added; historical chapter "
-                "events can be backfilled "
-                "later."
-            )
-
-        except Exception as error:
-            print(
-                "    Could not retrieve "
-                "chapter metadata: "
-                f"{error}"
-            )
-
-            print(
-                "    The work will still be "
-                "added; historical chapter "
-                "events can be backfilled "
-                "later."
-            )
-
-    collected_at = datetime.now(
-        timezone.utc
-    )
-
-    # Registration and initial snapshot
-    # must succeed or fail together.
-    try:
-        work_id = register_work_with_snapshot(
-            ao3_work_id=ao3_work_id,
-            title=title,
-            stats=stats,
-            source="ao3_public",
-            collected_at=collected_at,
-        )
-
-    except Exception as error:
-        print(
-            "    Could not register work "
-            "and initial snapshot: "
-            f"{error}"
-        )
-
-        raise
-
-    print(
-        "    Work registered and initial "
-        "snapshot saved."
-    )
-
-    # Historical events are recoverable
-    # independently of work registration.
-    try:
-        events_created = (
-            backfill_discovered_events(
-                work_id,
-                stats,
-                chapters,
-            )
+        mark_discovery_backfill_complete(
+            work_id
         )
 
         print(
-            f"    Historical events added: "
-            f"{events_created}"
+            "    Historical event "
+            "initialization complete."
         )
 
-    except Exception as error:
+    else:
         print(
-            "    Work and snapshot were saved, "
-            "but event backfill failed: "
-            f"{error}"
+            "    Historical event "
+            "initialization remains pending."
         )
 
-        print(
-            "    Events can be backfilled "
-            "later from the CLI."
-        )
-
-    print(
-        "    Initialization complete."
-    )
-
-    return True
+    return events_created
 
 
 def discover_and_add_new_works():
@@ -550,9 +530,6 @@ def discover_and_add_new_works():
             in tracked_ids
         ]
 
-        # An empty public listing is unexpected
-        # when public works are already tracked.
-        # Do not record it as a healthy discovery.
         if not ao3_works and tracked_works:
             raise RuntimeError(
                 "AO3 returned zero parsed works "
@@ -598,35 +575,22 @@ def discover_and_add_new_works():
         print(f"    Work ID: {work['ao3_work_id']}")
 
     print()
-    print("Initializing new works...")
+    print("Registering new works...")
 
-    added = 0
+    try:
+        added = register_discovered_works(
+            new_works
+        )
 
-    for work in new_works:
-        try:
-            success = initialize_discovered_work(
-                work
-            )
-
-            if not success:
-                raise RuntimeError(
-                    "Could not initialize "
-                    f"{work['title']}."
-                )
-
-            added += 1
-
-        except Exception as error:
-            # Stop making discovery requests
-            # after an initialization failure.
-            return handle_discovery_failure(
-                error,
-                status="partial",
-                found=len(ao3_works),
-                new=len(new_works),
-                added=added,
-                failed=1,
-            )
+    except Exception as error:
+        return handle_discovery_failure(
+            error,
+            status="partial",
+            found=len(ao3_works),
+            new=len(new_works),
+            added=0,
+            failed=len(new_works),
+        )
 
     record_discovery_success()
 
@@ -635,6 +599,10 @@ def discover_and_add_new_works():
     print(f"  New works found: {len(new_works)}")
     print(f"  Added: {added}")
     print("  Failed: 0")
+    print(
+        "  Initial statistics and historical events "
+        "will be retrieved during collection."
+    )
     print()
 
     return discovery_result(

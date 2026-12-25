@@ -10,6 +10,7 @@ from dashboard_data import (
     get_period_changes,
     get_latest_private_stats,
     get_overview_data,
+    prepare_overview_presentation,
     get_snapshot_count,
     get_snapshot_management_data,
     get_work_count,
@@ -200,6 +201,9 @@ def metric_delta(value):
 
 
 def display_source(source):
+    if source is None or pd.isna(source):
+        return "—"
+
     return SOURCE_LABELS.get(
         source,
         source,
@@ -233,23 +237,15 @@ def render_overview(
     work_count = get_work_count()
     snapshot_count = get_snapshot_count()
 
-    total_hits = int(
-        overview["hits"].fillna(0).sum()
+    presentation = prepare_overview_presentation(
+        overview
     )
 
-    total_kudos = int(
-        overview["kudos"].fillna(0).sum()
-    )
+    totals = presentation["totals"]
 
-    total_comments = int(
-        overview["comments"].fillna(0).sum()
-    )
-
-    total_bookmarks = int(
-        overview["public_bookmarks"]
-        .fillna(0)
-        .sum()
-    )
+    observed_count = presentation[
+        "observed_count"
+    ]
 
     available = (
         changes["baseline_collected_at"]
@@ -265,20 +261,28 @@ def render_overview(
     )
 
     if full_coverage:
-        total_hits_change = int(
-            changes["hits_change"].sum()
+        total_hits_change = (
+            changes["hits_change"].sum(
+                min_count=total_works
+            )
         )
 
-        total_kudos_change = int(
-            changes["kudos_change"].sum()
+        total_kudos_change = (
+            changes["kudos_change"].sum(
+                min_count=total_works
+            )
         )
 
-        total_comments_change = int(
-            changes["comments_change"].sum()
+        total_comments_change = (
+            changes["comments_change"].sum(
+                min_count=total_works
+            )
         )
 
-        total_bookmarks_change = int(
-            changes["bookmarks_change"].sum()
+        total_bookmarks_change = (
+            changes["bookmarks_change"].sum(
+                min_count=total_works
+            )
         )
 
     else:
@@ -293,7 +297,6 @@ def render_overview(
 
     st.divider()
 
-
     column1, column2, column3 = st.columns(3)
 
     with column1:
@@ -305,13 +308,13 @@ def render_overview(
     with column2:
         st.metric(
             "Total hits",
-            f"{total_hits:,}",
+            display_number(totals["hits"]),
         )
 
     with column3:
         st.metric(
             "Total kudos",
-            f"{total_kudos:,}",
+            display_number(totals["kudos"]),
         )
 
     column4, column5, column6 = st.columns(3)
@@ -319,19 +322,29 @@ def render_overview(
     with column4:
         st.metric(
             "Comments",
-            f"{total_comments:,}",
+            display_number(totals["comments"]),
         )
 
     with column5:
         st.metric(
             "Public bookmarks",
-            f"{total_bookmarks:,}",
+            display_number(
+                totals["public_bookmarks"]
+            ),
         )
 
     with column6:
         st.metric(
             "Historical snapshots",
             f"{snapshot_count:,}",
+        )
+
+    if observed_count < work_count:
+        st.info(
+            f"Current totals reflect available "
+            f"statistics. {observed_count} of "
+            f"{work_count} tracked works have "
+            f"at least one snapshot."
         )
 
     st.divider()
@@ -347,36 +360,28 @@ def render_overview(
     with growth1:
         st.metric(
             "Hits gained",
-            display_change(
-                total_hits_change
-            ),
+            display_change(total_hits_change),
         )
 
     with growth2:
         st.metric(
             "Kudos gained",
-            display_change(
-                total_kudos_change
-            ),
+            display_change(total_kudos_change),
         )
 
     with growth3:
         st.metric(
             "Comments gained",
-            display_change(
-                total_comments_change
-            ),
+            display_change(total_comments_change),
         )
 
     with growth4:
         st.metric(
             "Bookmarks gained",
-            display_change(
-                total_bookmarks_change
-            ),
+            display_change(total_bookmarks_change),
         )
 
-    if not full_coverage:
+    if total_works > 0 and not full_coverage:
         st.info(
             f"Portfolio totals are unavailable "
             f"for this window because only "
@@ -389,52 +394,8 @@ def render_overview(
 
     st.subheader("Current stats by work")
 
-    table_data = overview[
-        [
-            "title",
-            "hits",
-            "kudos",
-            "comments",
-            "public_bookmarks",
-            "word_count",
-            "chapters_published",
-            "chapters_total",
-        ]
-    ].copy()
-
-    table_data["chapters"] = (
-        table_data["chapters_published"]
-        .fillna(0)
-        .astype(int)
-        .astype(str)
-        + "/"
-        + table_data["chapters_total"]
-        .fillna(0)
-        .astype(int)
-        .astype(str)
-    )
-
-    table_data = table_data.drop(
-        columns=[
-            "chapters_published",
-            "chapters_total",
-        ]
-    )
-
-    table_data = table_data.rename(
-        columns={
-            "title": "Work",
-            "hits": "Hits",
-            "kudos": "Kudos",
-            "comments": "Comments",
-            "public_bookmarks": "Bookmarks",
-            "word_count": "Words",
-            "chapters": "Chapters",
-        }
-    )
-
     st.dataframe(
-        table_data,
+        presentation["table"],
         hide_index=True,
         use_container_width=True,
     )
@@ -460,13 +421,9 @@ def render_overview(
     ].copy()
 
     growth_chart_data = (
-        growth_chart_data.dropna(
-            subset=["hits_change"]
-        )
-    )
-
-    growth_chart_data = (
-        growth_chart_data.sort_values(
+        growth_chart_data
+        .dropna(subset=["hits_change"])
+        .sort_values(
             by="hits_change",
             ascending=True,
         )
@@ -512,51 +469,43 @@ def render_overview(
 
     st.subheader("Total hits by work")
 
-    chart_data = overview[
-        [
-            "title",
-            "hits",
-        ]
-    ].copy()
+    chart_data = presentation["hits_chart"]
 
-    chart_data["hits"] = (
-        chart_data["hits"].fillna(0)
-    )
-
-    chart_data = chart_data.sort_values(
-        by="hits",
-        ascending=True,
-    )
-
-    figure = px.bar(
-        chart_data,
-        x="hits",
-        y="title",
-        orientation="h",
-        labels={
-            "hits": "Hits",
-            "title": "Work",
-        },
-    )
-
-    figure.update_layout(
-        yaxis_title=None,
-        xaxis_title="Hits",
-    )
-
-    figure.update_traces(
-        hovertemplate=(
-            "<b>%{y}</b><br>"
-            "Hits: %{x:,}"
-            "<extra></extra>"
+    if chart_data.empty:
+        st.info(
+            "No hit statistics have been "
+            "collected yet."
         )
-    )
 
-    st.plotly_chart(
-        figure,
-        use_container_width=True,
-    )
+    else:
+        figure = px.bar(
+            chart_data,
+            x="hits",
+            y="title",
+            orientation="h",
+            labels={
+                "hits": "Hits",
+                "title": "Work",
+            },
+        )
 
+        figure.update_layout(
+            yaxis_title=None,
+            xaxis_title="Hits",
+        )
+
+        figure.update_traces(
+            hovertemplate=(
+                "<b>%{y}</b><br>"
+                "Hits: %{x:,}"
+                "<extra></extra>"
+            )
+        )
+
+        st.plotly_chart(
+            figure,
+            use_container_width=True,
+        )
 
 def render_period_changes(
     changes,
@@ -2683,15 +2632,11 @@ def main():
 
     window_label = st.radio(
         "Change window",
-        options=list(
-            window_options.keys()
-        ),
+        options=list(window_options.keys()),
         horizontal=True,
     )
 
-    window_hours = (
-        window_options[window_label]
-    )
+    window_hours = window_options[window_label]
 
     changes = get_period_changes(
         window_hours
@@ -2702,6 +2647,13 @@ def main():
         changes,
         window_label,
     )
+
+    if overview.empty:
+        st.info(
+            "No works are currently being tracked."
+        )
+
+        return
 
     render_work_detail(
         overview,

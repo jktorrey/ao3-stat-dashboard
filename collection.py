@@ -14,6 +14,12 @@ from database import (
     get_latest_public_chapter_state,
     chapter_event_exists,
     event_type_exists,
+    get_events_for_work,
+    is_discovery_backfill_pending,
+)
+
+from discovery import (
+    backfill_pending_discovery_events,
 )
 
 INTER_WORK_DELAY_SECONDS = 5
@@ -302,9 +308,7 @@ def collect_work_stats(
     )
 
     try:
-        stats = fetch_work_stats(
-            url
-        )
+        stats = fetch_work_stats(url)
 
     except Exception as error:
         failed_work = {
@@ -313,9 +317,7 @@ def collect_work_stats(
             "error": str(error),
         }
 
-        print(
-            f"  Collection failed: {error}"
-        )
+        print(f"  Collection failed: {error}")
         print()
 
         return {
@@ -326,40 +328,27 @@ def collect_work_stats(
             "failed_work": failed_work,
         }
 
-    detected_at = datetime.now(
-        timezone.utc
-    )
+    detected_at = datetime.now(timezone.utc)
 
     current_chapters_published = (
-        stats.get(
-            "chapters_published"
-        )
+        stats.get("chapters_published")
     )
 
     current_chapters_total = (
-        stats.get(
-            "chapters_total"
-        )
+        stats.get("chapters_total")
     )
 
-    print(
-        f"  Hits: {stats.get('hits')}"
-    )
-    print(
-        f"  Kudos: {stats.get('kudos')}"
-    )
-    print(
-        f"  Comments: "
-        f"{stats.get('comments')}"
-    )
+    print(f"  Hits: {stats.get('hits')}")
+    print(f"  Kudos: {stats.get('kudos')}")
+    print(f"  Comments: {stats.get('comments')}")
+
     print(
         f"  Public bookmarks: "
         f"{stats.get('public_bookmarks')}"
     )
-    print(
-        f"  Words: "
-        f"{stats.get('word_count')}"
-    )
+
+    print(f"  Words: {stats.get('word_count')}")
+
     print(
         "  Chapters: "
         f"{current_chapters_published}"
@@ -377,25 +366,90 @@ def collect_work_stats(
     successful_work = {
         "title": title,
         "ao3_work_id": ao3_work_id,
-        "hits": stats.get(
-            "hits"
-        ),
-        "kudos": stats.get(
-            "kudos"
-        ),
-        "comments": stats.get(
-            "comments"
-        ),
+        "hits": stats.get("hits"),
+        "kudos": stats.get("kudos"),
+        "comments": stats.get("comments"),
         "public_bookmarks": stats.get(
             "public_bookmarks"
         ),
     }
 
+    result = {
+        "saved": 1,
+        "failed": 0,
+        "events_created": 0,
+        "successful_work": successful_work,
+        "failed_work": None,
+    }
+
+    try:
+        backfill_pending = (
+            is_discovery_backfill_pending(
+                work_id
+            )
+        )
+
+    except Exception as error:
+        print(
+            "  Snapshot saved, but could not "
+            "check historical initialization "
+            f"state: {error}"
+        )
+
+        print()
+        return result
+
+    if backfill_pending:
+        events_before = None
+
+        try:
+            events_before = len(
+                get_events_for_work(work_id)
+            )
+
+            result["events_created"] = (
+                backfill_pending_discovery_events(
+                    work_id,
+                    url,
+                    stats,
+                )
+            )
+
+        except Exception as error:
+            print(
+                "  Snapshot saved, but deferred "
+                "historical event initialization "
+                f"failed: {error}"
+            )
+
+            print(
+                "  Historical initialization "
+                "can be retried during collection."
+            )
+
+            if events_before is not None:
+                try:
+                    events_after = len(
+                        get_events_for_work(work_id)
+                    )
+
+                    result["events_created"] = max(
+                        0,
+                        events_after - events_before,
+                    )
+
+                except Exception as count_error:
+                    print(
+                        "  Could not count partially "
+                        f"saved events: {count_error}"
+                    )
+
+        print()
+        return result
+
     chapter_increase = (
-        previous_chapters_published
-        is not None
-        and current_chapters_published
-        is not None
+        previous_chapters_published is not None
+        and current_chapters_published is not None
         and current_chapters_published
         > previous_chapters_published
     )
@@ -411,8 +465,7 @@ def collect_work_stats(
     )
 
     completion_transition = (
-        previous_chapters_published
-        is not None
+        previous_chapters_published is not None
         and not previous_complete
         and current_complete
     )
@@ -423,16 +476,12 @@ def collect_work_stats(
         chapter_increase
         or (
             completion_transition
-            and not stats.get(
-                "completed_date"
-            )
+            and not stats.get("completed_date")
         )
     ):
         try:
-            chapter_metadata = (
-                fetch_chapter_metadata(
-                    url
-                )
+            chapter_metadata = fetch_chapter_metadata(
+                url
             )
 
         except Exception as error:
@@ -451,20 +500,16 @@ def collect_work_stats(
     events_created = 0
 
     try:
-        new_events = (
-            create_detected_chapter_events(
-                work_id=work_id,
-                previous_chapter_count=(
-                    previous_chapters_published
-                ),
-                current_chapter_count=(
-                    current_chapters_published
-                ),
-                detected_at=detected_at,
-                chapter_metadata=(
-                    chapter_metadata
-                ),
-            )
+        new_events = create_detected_chapter_events(
+            work_id=work_id,
+            previous_chapter_count=(
+                previous_chapters_published
+            ),
+            current_chapter_count=(
+                current_chapters_published
+            ),
+            detected_at=detected_at,
+            chapter_metadata=chapter_metadata,
         )
 
         events_created += new_events
@@ -476,29 +521,25 @@ def collect_work_stats(
         )
 
     try:
-        new_events = (
-            create_detected_completion_event(
-                work_id=work_id,
-                previous_chapters_published=(
-                    previous_chapters_published
-                ),
-                previous_chapters_total=(
-                    previous_chapters_total
-                ),
-                current_chapters_published=(
-                    current_chapters_published
-                ),
-                current_chapters_total=(
-                    current_chapters_total
-                ),
-                completed_date=stats.get(
-                    "completed_date"
-                ),
-                detected_at=detected_at,
-                chapter_metadata=(
-                    chapter_metadata
-                ),
-            )
+        new_events = create_detected_completion_event(
+            work_id=work_id,
+            previous_chapters_published=(
+                previous_chapters_published
+            ),
+            previous_chapters_total=(
+                previous_chapters_total
+            ),
+            current_chapters_published=(
+                current_chapters_published
+            ),
+            current_chapters_total=(
+                current_chapters_total
+            ),
+            completed_date=stats.get(
+                "completed_date"
+            ),
+            detected_at=detected_at,
+            chapter_metadata=chapter_metadata,
         )
 
         events_created += new_events
@@ -506,21 +547,13 @@ def collect_work_stats(
     except Exception as error:
         print(
             "  Snapshot saved, but work "
-            "completion detection failed: "
-            f"{error}"
+            f"completion detection failed: {error}"
         )
 
-    print()
+    result["events_created"] = events_created
 
-    return {
-        "saved": 1,
-        "failed": 0,
-        "events_created":
-            events_created,
-        "successful_work":
-            successful_work,
-        "failed_work": None,
-    }
+    print()
+    return result
 
 
 def collect_all_stats():

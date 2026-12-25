@@ -230,13 +230,8 @@ def build_daily_summary(
 ):
     initialize_database()
 
-    changes = get_period_changes(
-        hours
-    )
-
-    recent_events = get_recent_events(
-        hours
-    )
+    changes = get_period_changes(hours)
+    recent_events = get_recent_events(hours)
 
     now_local = datetime.now(
         timezone.utc
@@ -244,25 +239,13 @@ def build_daily_summary(
         LOCAL_TIMEZONE
     )
 
-    lines = []
-
-    lines.append(
-        "AO3 Daily Stats Summary"
-    )
-
-    lines.append(
-        now_local.strftime(
-            "%B %d, %Y"
-        )
-    )
-
-    lines.append("")
-
-    lines.append(
-        f"Previous {hours} hours"
-    )
-
-    lines.append("")
+    lines = [
+        "AO3 Daily Stats Summary",
+        now_local.strftime("%B %d, %Y"),
+        "",
+        f"Previous {hours} hours",
+        "",
+    ]
 
     if changes.empty:
         lines.append(
@@ -274,9 +257,7 @@ def build_daily_summary(
     total_works = len(changes)
 
     available = (
-        changes[
-            "baseline_collected_at"
-        ]
+        changes["baseline_collected_at"]
         .notna()
         .sum()
     )
@@ -290,27 +271,19 @@ def build_daily_summary(
 
     if full_coverage:
         hits_change = int(
-            changes[
-                "hits_change"
-            ].sum()
+            changes["hits_change"].sum()
         )
 
         kudos_change = int(
-            changes[
-                "kudos_change"
-            ].sum()
+            changes["kudos_change"].sum()
         )
 
         comments_change = int(
-            changes[
-                "comments_change"
-            ].sum()
+            changes["comments_change"].sum()
         )
 
         bookmarks_change = int(
-            changes[
-                "bookmarks_change"
-            ].sum()
+            changes["bookmarks_change"].sum()
         )
 
         lines.append(
@@ -339,34 +312,38 @@ def build_daily_summary(
         )
 
         lines.append(
-            f"  24-hour baseline coverage: "
+            f"  {hours}-hour baseline coverage: "
             f"{available} of "
             f"{total_works} works."
         )
 
     lines.append("")
-
     lines.append("By work")
 
     work_changes = changes.sort_values(
         by="title"
     )
 
-    for _, work in (
-        work_changes.iterrows()
-    ):
+    for _, work in work_changes.iterrows():
         title = work["title"]
 
         lines.append("")
         lines.append(title)
 
         if pd.isna(
-            work[
-                "baseline_collected_at"
-            ]
+            work["current_collected_at"]
         ):
             lines.append(
-                "  No 24-hour baseline yet."
+                "  No statistics collected yet."
+            )
+
+            continue
+
+        if pd.isna(
+            work["baseline_collected_at"]
+        ):
+            lines.append(
+                f"  No {hours}-hour baseline yet."
             )
 
             continue
@@ -391,13 +368,9 @@ def build_daily_summary(
             f"{format_change(work['bookmarks_change'])}"
         )
 
-        baseline_hours = work[
-            "baseline_hours"
-        ]
+        baseline_hours = work["baseline_hours"]
 
-        if pd.notna(
-            baseline_hours
-        ):
+        if pd.notna(baseline_hours):
             lines.append(
                 "  Actual comparison window: "
                 f"{float(baseline_hours):.1f} hours"
@@ -413,12 +386,9 @@ def build_daily_summary(
         )
 
     else:
-        for _, event in (
-            recent_events.iterrows()
-        ):
+        for _, event in recent_events.iterrows():
             lines.append(
-                "  "
-                + format_event(event)
+                "  " + format_event(event)
             )
 
     return "\n".join(lines)

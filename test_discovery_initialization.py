@@ -2,6 +2,7 @@ import unittest
 import tempfile
 
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import database
@@ -35,38 +36,19 @@ class DiscoveryInitializationTests(unittest.TestCase):
             ),
         }
 
-        self.stats = {
-            "hits": 100,
-            "kudos": 10,
-            "comments": 2,
-            "public_bookmarks": 3,
-            "word_count": 2000,
-            "chapters_published": 1,
-            "chapters_total": 1,
-            "published_date": "2026-11-28",
-        }
-
         self.mock_listing = self.start_patch(
             "discovery.fetch_user_works"
         )
 
-        self.mock_listing.return_value = [
-            self.work
-        ]
+        self.mock_listing.return_value = [self.work]
 
         self.mock_stats = self.start_patch(
-            "discovery.fetch_work_stats"
-        )
-
-        self.mock_stats.return_value = (
-            self.stats
+            "collector.fetch_ao3_page"
         )
 
         self.mock_chapters = self.start_patch(
             "discovery.fetch_chapter_metadata"
         )
-
-        self.mock_chapters.return_value = []
 
     def start_patch(self, target):
         patcher = patch(target)
@@ -76,72 +58,60 @@ class DiscoveryInitializationTests(unittest.TestCase):
 
         return mocked
 
-    def assert_work_not_registered(self):
-        self.assertIsNone(
-            database.get_work_by_ao3_id(123)
-        )
+    def get_registered_work_id(self):
+        saved = database.get_work_by_ao3_id(123)
 
-        self.assertEqual(
-            len(database.get_all_works()),
-            0,
-        )
+        self.assertIsNotNone(saved)
+
+        return saved[0]
 
     def test_actual_work_registration(self):
         result = discovery.discover_and_add_new_works()
 
-        self.assertEqual(
-            result["status"], "success"
-        )
-
+        self.assertEqual(result["status"], "success")
         self.assertEqual(result["added"], 1)
 
-        saved_work = database.get_work_by_ao3_id(
-            123
+        saved = database.get_work_by_ao3_id(123)
+
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved[2], "Test Work")
+        self.assertEqual(saved[3], self.work["url"])
+
+        self.assertTrue(
+            database.is_discovery_backfill_pending(
+                saved[0]
+            )
         )
 
-        self.assertIsNotNone(saved_work)
-        self.assertEqual(saved_work[2], "Test Work")
-
-        self.mock_stats.assert_called_once_with(
-            self.work["url"],
-            max_attempts=1,
-        )
-
-    def test_initial_snapshot_created(self):
+    def test_initial_snapshot_deferred(self):
         discovery.discover_and_add_new_works()
 
-        saved_work = database.get_work_by_ao3_id(
-            123
+        work_id = self.get_registered_work_id()
+
+        self.assertEqual(
+            database.get_snapshots_for_work(work_id),
+            [],
         )
 
-        snapshots = database.get_snapshots_for_work(
-            saved_work[0]
-        )
+        self.mock_stats.assert_not_called()
 
-        self.assertEqual(len(snapshots), 1)
-
-        snapshot = snapshots[0]
-
-        self.assertEqual(snapshot[1], 100)
-        self.assertEqual(snapshot[2], 10)
-        self.assertEqual(snapshot[3], 2)
-        self.assertEqual(snapshot[4], 3)
-        self.assertEqual(snapshot[5], 2000)
-        self.assertEqual(snapshot[11], "ao3_public")
-
-    def test_publication_event_created(self):
+    def test_publication_event_deferred(self):
         discovery.discover_and_add_new_works()
 
-        saved_work = database.get_work_by_ao3_id(
-            123
+        work_id = self.get_registered_work_id()
+
+        self.assertEqual(
+            database.get_events_for_work(work_id),
+            [],
         )
 
         self.assertTrue(
-            database.event_type_exists(
-                saved_work[0],
-                "work_published",
+            database.is_discovery_backfill_pending(
+                work_id
             )
         )
+
+        self.mock_chapters.assert_not_called()
 
     def test_repeated_discovery_no_duplicates(self):
         first = discovery.discover_and_add_new_works()
@@ -156,19 +126,10 @@ class DiscoveryInitializationTests(unittest.TestCase):
             1,
         )
 
-        saved_work = database.get_work_by_ao3_id(
-            123
-        )
+        self.mock_stats.assert_not_called()
+        self.mock_chapters.assert_not_called()
 
-        snapshots = database.get_snapshots_for_work(
-            saved_work[0]
-        )
-
-        self.assertEqual(len(snapshots), 1)
-
-        self.mock_stats.assert_called_once()
-
-    def test_initial_stats_429(self):
+    def test_initial_stats_429_does_not_block_registration(self):
         self.mock_stats.side_effect = AO3HTTPError(
             status_code=429,
             url=self.work["url"],
@@ -177,17 +138,14 @@ class DiscoveryInitializationTests(unittest.TestCase):
 
         result = discovery.discover_and_add_new_works()
 
-        self.assertEqual(
-            result["status"], "partial"
-        )
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["added"], 1)
 
-        self.assertIn("HTTP 429", result["error"])
+        self.get_registered_work_id()
 
-        self.assert_work_not_registered()
+        self.mock_stats.assert_not_called()
 
-        self.mock_chapters.assert_not_called()
-
-    def test_initial_stats_404(self):
+    def test_initial_stats_404_does_not_block_registration(self):
         self.mock_stats.side_effect = AO3HTTPError(
             status_code=404,
             url=self.work["url"],
@@ -195,78 +153,136 @@ class DiscoveryInitializationTests(unittest.TestCase):
 
         result = discovery.discover_and_add_new_works()
 
-        self.assertEqual(
-            result["status"], "partial"
-        )
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["added"], 1)
 
-        self.assertIn("HTTP 404", result["error"])
+        self.get_registered_work_id()
 
-        self.assert_work_not_registered()
+        self.mock_stats.assert_not_called()
 
-    def test_chapter_metadata_429(self):
-        self.stats["chapters_published"] = 2
-        self.stats["chapters_total"] = 3
-
+    def test_chapter_metadata_requests_deferred(self):
         self.mock_chapters.side_effect = AO3HTTPError(
-            status_code=429,
+            status_code=503,
             url=self.work["url"],
             retry_after=3600,
         )
 
         result = discovery.discover_and_add_new_works()
 
-        self.assertEqual(
-            result["status"], "partial"
-        )
-
-        self.assertIn("HTTP 429", result["error"])
-
-        self.assert_work_not_registered()
-
-        self.mock_chapters.assert_called_once_with(
-            self.work["url"],
-            max_attempts=1,
-        )
-
-    def test_chapter_metadata_503(self):
-        self.stats["chapters_published"] = 2
-        self.stats["chapters_total"] = 3
-
-        self.mock_chapters.side_effect = AO3HTTPError(
-            status_code=503,
-            url=self.work["url"],
-        )
-
-        result = discovery.discover_and_add_new_works()
-
-        self.assertEqual(
-            result["status"], "partial"
-        )
-
-        self.assertIn("HTTP 503", result["error"])
-
-        self.assert_work_not_registered()
-
-    def test_optional_chapter_metadata_failure(self):
-        self.stats["chapters_published"] = 2
-        self.stats["chapters_total"] = 3
-
-        self.mock_chapters.side_effect = AO3HTTPError(
-            status_code=404,
-            url=self.work["url"],
-        )
-
-        result = discovery.discover_and_add_new_works()
-
-        self.assertEqual(
-            result["status"], "success"
-        )
-
+        self.assertEqual(result["status"], "success")
         self.assertEqual(result["added"], 1)
 
-        self.assertIsNotNone(
-            database.get_work_by_ao3_id(123)
+        self.get_registered_work_id()
+
+        self.mock_chapters.assert_not_called()
+
+    def test_christmas_eve_discovery_regression(self):
+        for ao3_id in range(101, 108):
+            database.add_work(
+                ao3_id,
+                f"Existing Work {ao3_id}",
+            )
+
+        existing = [
+            {
+                "ao3_work_id": ao3_id,
+                "title": f"Existing Work {ao3_id}",
+                "url": (
+                    "https://archiveofourown.org"
+                    f"/works/{ao3_id}"
+                ),
+            }
+            for ao3_id in range(101, 108)
+        ]
+
+        new_works = [
+            {
+                "ao3_work_id": 98117806,
+                "title": "While You Were Hunting",
+                "url": (
+                    "https://archiveofourown.org"
+                    "/works/98117806"
+                ),
+            },
+            {
+                "ao3_work_id": 96786496,
+                "title": "Some Like It Room Temperature",
+                "url": (
+                    "https://archiveofourown.org"
+                    "/works/96786496"
+                ),
+            },
+        ]
+
+        self.mock_listing.return_value = (
+            new_works + existing
         )
+
+        self.mock_stats.side_effect = AO3HTTPError(
+            status_code=429,
+            url=new_works[0]["url"],
+        )
+
+        result = discovery.discover_and_add_new_works()
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["found"], 9)
+        self.assertEqual(result["new"], 2)
+        self.assertEqual(result["added"], 2)
+        self.assertEqual(result["failed"], 0)
+
+        self.assertEqual(
+            len(database.get_all_works()),
+            9,
+        )
+
+        for work in new_works:
+            saved = database.get_work_by_ao3_id(
+                work["ao3_work_id"]
+            )
+
+            self.assertIsNotNone(saved)
+
+            self.assertTrue(
+                database.is_discovery_backfill_pending(
+                    saved[0]
+                )
+            )
+
+        self.mock_stats.assert_not_called()
+        self.mock_chapters.assert_not_called()
+
+    def test_successful_detection_resets_previous_failures(self):
+        database.record_discovery_failure(
+            error="Previous HTTP 429",
+            retry_after=(
+                datetime.now(timezone.utc)
+                - timedelta(minutes=1)
+            ),
+        )
+
+        result = discovery.discover_and_add_new_works()
+
+        state = database.get_discovery_state()
+
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["added"], 1)
+
+        self.assertEqual(
+            state["discovery_failure_count"],
+            0,
+        )
+
+        self.assertIsNone(
+            state["discovery_retry_after"]
+        )
+
+        self.assertIsNotNone(
+            state["last_successful_discovery"]
+        )
+
+        self.mock_stats.assert_not_called()
+        self.mock_chapters.assert_not_called()
 
 
 if __name__ == "__main__":

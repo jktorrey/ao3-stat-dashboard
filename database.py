@@ -15,7 +15,9 @@ def initialize_database():
             id INTEGER PRIMARY KEY,
             ao3_work_id INTEGER UNIQUE NOT NULL,
             title TEXT NOT NULL,
-            url TEXT NOT NULL
+            url TEXT NOT NULL,
+            discovery_backfill_pending INTEGER
+                NOT NULL DEFAULT 0
         )
     """)
 
@@ -67,6 +69,22 @@ def initialize_database():
             FOREIGN KEY (work_id) REFERENCES works(id)
         )
     """)
+
+    work_cursor = connection.execute(
+        "PRAGMA table_info(works)"
+    )
+
+    work_columns = [
+        row[1]
+        for row in work_cursor.fetchall()
+    ]
+
+    if "discovery_backfill_pending" not in work_columns:
+        connection.execute("""
+            ALTER TABLE works
+            ADD COLUMN discovery_backfill_pending
+            INTEGER NOT NULL DEFAULT 0
+        """)
 
     snapshot_cursor = connection.execute(
         "PRAGMA table_info(snapshots)"
@@ -293,6 +311,122 @@ def register_work_with_snapshot(
         )
 
     return work_id
+
+
+def register_discovered_works(works):
+    added = 0
+
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection, connection:
+
+        connection.execute("BEGIN IMMEDIATE")
+
+        for work in works:
+            ao3_work_id = work["ao3_work_id"]
+            title = work["title"]
+
+            url = (
+                "https://archiveofourown.org"
+                f"/works/{ao3_work_id}"
+            )
+
+            cursor = connection.execute("""
+                INSERT INTO works (
+                    ao3_work_id,
+                    title,
+                    url,
+                    discovery_backfill_pending
+                )
+                VALUES (?, ?, ?, 1)
+                ON CONFLICT(ao3_work_id)
+                DO NOTHING
+            """, (
+                ao3_work_id,
+                title,
+                url,
+            ))
+
+            added += cursor.rowcount
+
+    return added
+
+
+def is_discovery_backfill_pending(work_id):
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection:
+
+        cursor = connection.execute("""
+            SELECT discovery_backfill_pending
+            FROM works
+            WHERE id = ?
+        """, (work_id,))
+
+        row = cursor.fetchone()
+
+    return row is not None and bool(row[0])
+
+
+def get_discovery_backfill_retry_after(work_id):
+    key = f"discovery_backfill_retry_after:{work_id}"
+
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection:
+
+        cursor = connection.execute("""
+            SELECT value
+            FROM settings
+            WHERE key = ?
+        """, (key,))
+
+        row = cursor.fetchone()
+
+    if row is None:
+        return None
+
+    return datetime.fromisoformat(row[0])
+
+
+def set_discovery_backfill_retry_after(
+    work_id,
+    timestamp,
+):
+    key = f"discovery_backfill_retry_after:{work_id}"
+
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection, connection:
+
+        connection.execute("""
+            INSERT INTO settings (key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key)
+            DO UPDATE SET value = excluded.value
+        """, (
+            key,
+            timestamp.isoformat(),
+        ))
+
+
+def mark_discovery_backfill_complete(work_id):
+    key = f"discovery_backfill_retry_after:{work_id}"
+
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection, connection:
+
+        connection.execute("""
+            UPDATE works
+            SET discovery_backfill_pending = 0
+            WHERE id = ?
+        """, (work_id,))
+
+        connection.execute("""
+            DELETE FROM settings
+            WHERE key = ?
+        """, (key,))
 
 
 def get_snapshots_for_work(work_id):

@@ -147,6 +147,104 @@ def get_overview_data():
     return dataframe
 
 
+def prepare_overview_presentation(overview):
+    observed_count = int(
+        overview["collected_at"].notna().sum()
+    )
+
+    totals = {
+        metric: overview[metric].sum(min_count=1)
+        for metric in (
+            "hits",
+            "kudos",
+            "comments",
+            "public_bookmarks",
+        )
+    }
+
+    table_data = overview[
+        [
+            "title",
+            "hits",
+            "kudos",
+            "comments",
+            "public_bookmarks",
+            "word_count",
+            "chapters_published",
+            "chapters_total",
+        ]
+    ].copy()
+
+    chapter_display = []
+
+    for published, total in zip(
+        table_data["chapters_published"],
+        table_data["chapters_total"],
+    ):
+        if pd.isna(published):
+            chapter_display.append("—")
+            continue
+
+        total_display = (
+            "?"
+            if pd.isna(total)
+            else str(int(total))
+        )
+
+        chapter_display.append(
+            f"{int(published)}/{total_display}"
+        )
+
+    table_data["chapters"] = chapter_display
+
+    table_data["status"] = [
+        "Awaiting statistics"
+        if pd.isna(collected_at)
+        else "Available"
+        for collected_at in overview["collected_at"]
+    ]
+
+    table_data = table_data.drop(
+        columns=[
+            "chapters_published",
+            "chapters_total",
+        ]
+    )
+
+    table_data = table_data.rename(
+        columns={
+            "title": "Work",
+            "hits": "Hits",
+            "kudos": "Kudos",
+            "comments": "Comments",
+            "public_bookmarks": "Bookmarks",
+            "word_count": "Words",
+            "chapters": "Chapters",
+            "status": "Statistics",
+        }
+    )
+
+    hits_chart_data = overview[
+        ["title", "hits"]
+    ].copy()
+
+    hits_chart_data = (
+        hits_chart_data
+        .dropna(subset=["hits"])
+        .sort_values(
+            by="hits",
+            ascending=True,
+        )
+    )
+
+    return {
+        "totals": totals,
+        "observed_count": observed_count,
+        "table": table_data,
+        "hits_chart": hits_chart_data,
+    }
+
+
 def get_work_history(work_id):
     connection = sqlite3.connect(DATABASE_NAME)
 
@@ -273,7 +371,7 @@ def get_period_changes(hours):
     query = """
         SELECT
             snapshots.id AS snapshot_id,
-            snapshots.work_id,
+            works.id AS work_id,
             works.title,
             snapshots.collected_at,
             snapshots.hits,
@@ -281,11 +379,11 @@ def get_period_changes(hours):
             snapshots.comments,
             snapshots.public_bookmarks,
             snapshots.source
-        FROM snapshots
-        JOIN works
+        FROM works
+        LEFT JOIN snapshots
             ON works.id = snapshots.work_id
         ORDER BY
-            snapshots.work_id,
+            works.id,
             snapshots.collected_at,
             snapshots.id
     """
@@ -297,8 +395,22 @@ def get_period_changes(hours):
 
     connection.close()
 
+    result_columns = [
+        "work_id",
+        "title",
+        "current_collected_at",
+        "baseline_collected_at",
+        "baseline_hours",
+        "hits_change",
+        "kudos_change",
+        "comments_change",
+        "bookmarks_change",
+    ]
+
     if dataframe.empty:
-        return dataframe
+        return pd.DataFrame(
+            columns=result_columns
+        )
 
     dataframe["collected_at"] = pd.to_datetime(
         dataframe["collected_at"],
@@ -312,6 +424,26 @@ def get_period_changes(hours):
         "work_id",
         sort=False,
     ):
+        record = {
+            "work_id": work_id,
+            "title": history.iloc[0]["title"],
+            "current_collected_at": None,
+            "baseline_collected_at": None,
+            "baseline_hours": None,
+            "hits_change": None,
+            "kudos_change": None,
+            "comments_change": None,
+            "bookmarks_change": None,
+        }
+
+        history = history[
+            history["snapshot_id"].notna()
+        ].copy()
+
+        if history.empty:
+            records.append(record)
+            continue
+
         history = history.sort_values(
             by=[
                 "collected_at",
@@ -325,8 +457,13 @@ def get_period_changes(hours):
 
         if not public_history.empty:
             current = public_history.iloc[-1]
+
         else:
             current = history.iloc[-1]
+
+        record["current_collected_at"] = (
+            current["collected_at"]
+        )
 
         cutoff = (
             current["collected_at"]
@@ -336,20 +473,6 @@ def get_period_changes(hours):
         baseline_candidates = history[
             history["collected_at"] <= cutoff
         ]
-
-        record = {
-            "work_id": work_id,
-            "title": current["title"],
-            "current_collected_at": (
-                current["collected_at"]
-            ),
-            "baseline_collected_at": None,
-            "baseline_hours": None,
-            "hits_change": None,
-            "kudos_change": None,
-            "comments_change": None,
-            "bookmarks_change": None,
-        }
 
         if not baseline_candidates.empty:
             baseline = baseline_candidates.iloc[-1]
@@ -389,7 +512,10 @@ def get_period_changes(hours):
 
         records.append(record)
 
-    return pd.DataFrame(records)
+    return pd.DataFrame(
+        records,
+        columns=result_columns,
+    )
 
 
 def get_work_events(work_id):
