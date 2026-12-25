@@ -8,7 +8,7 @@ from collector import (
 
 from database import (
     initialize_database,
-    get_all_works,
+    get_works_for_collection,
     save_snapshot,
     add_event,
     get_latest_public_chapter_state,
@@ -559,7 +559,7 @@ def collect_work_stats(
 def collect_all_stats():
     initialize_database()
 
-    works = get_all_works()
+    works = get_works_for_collection()
 
     if not works:
         print(
@@ -575,6 +575,13 @@ def collect_all_stats():
             "failed_works": [],
         }
 
+    print(
+        "Collection priority: works without live "
+        "snapshots first, then oldest successful "
+        "live snapshot."
+    )
+    print()
+
     saved = 0
     failed = 0
     events_created = 0
@@ -582,15 +589,13 @@ def collect_all_stats():
     successful_works = []
     failed_works = []
 
-
     for index, (
         work_id,
         ao3_work_id,
         title,
         url,
-    ) in enumerate(
-        works
-    ):
+    ) in enumerate(works):
+
         if index > 0:
             print(
                 "Waiting "
@@ -626,10 +631,8 @@ def collect_all_stats():
             0,
         )
 
-        successful_work = (
-            result.get(
-                "successful_work"
-            )
+        successful_work = result.get(
+            "successful_work"
         )
 
         if successful_work:
@@ -646,30 +649,18 @@ def collect_all_stats():
                 failed_work
             )
 
-    print(
-        "Collection complete."
-    )
-    print(
-        f"  Snapshots saved: {saved}"
-    )
-    print(
-        f"  Failed: {failed}"
-    )
-    print(
-        "  Events created: "
-        f"{events_created}"
-    )
+    print("Collection complete.")
+    print(f"  Snapshots saved: {saved}")
+    print(f"  Failed: {failed}")
+    print(f"  Events created: {events_created}")
     print()
 
     return {
         "saved": saved,
         "failed": failed,
-        "events_created":
-            events_created,
-        "successful_works":
-            successful_works,
-        "failed_works":
-            failed_works,
+        "events_created": events_created,
+        "successful_works": successful_works,
+        "failed_works": failed_works,
     }
 
 

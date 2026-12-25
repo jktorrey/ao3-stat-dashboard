@@ -182,6 +182,44 @@ def get_all_works():
     return works
 
 
+def get_works_for_collection():
+    with closing(
+        sqlite3.connect(DATABASE_NAME)
+    ) as connection:
+
+        cursor = connection.execute("""
+            WITH latest_live AS (
+                SELECT
+                    work_id,
+                    MAX(
+                        julianday(collected_at)
+                    ) AS last_live
+                FROM snapshots
+                WHERE source = 'ao3_public'
+                GROUP BY work_id
+            )
+            SELECT
+                works.id,
+                works.ao3_work_id,
+                works.title,
+                works.url
+            FROM works
+            LEFT JOIN latest_live
+                ON works.id = latest_live.work_id
+            ORDER BY
+                CASE
+                    WHEN latest_live.last_live IS NULL
+                    THEN 0
+                    ELSE 1
+                END,
+                latest_live.last_live ASC,
+                works.title COLLATE NOCASE ASC,
+                works.ao3_work_id ASC
+        """)
+
+        return cursor.fetchall()
+
+
 def update_work(work_id, ao3_work_id, title):
     url = f"https://archiveofourown.org/works/{ao3_work_id}"
 
